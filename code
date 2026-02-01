@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+# =========================================
+# Reproducibility code for Results section
+# Identity collapse in delayed dissipative systems
+# (No plotting, numerical results only)
+# =========================================
+
+import numpy as np
+import csv
+
+# ===============================
+# Global parameters (Methods)
+# ===============================
+DT_REF = 1e-3
+N_REF = 200_000
+N_TRANS = 100_000
+EPSILON = 0.2
+
+TAUS   = np.linspace(0.25, 2.0, 7)     # delay τ
+GAMMAS = [0.5, 1.0, 1.5]               # dissipation γ
+ALPHAS = [2.0, 4.0, 6.0]               # nonlinearity α
+SEEDS  = range(20)                     # initial conditions
+DT_GRID = np.linspace(0.002, 0.20, 80) # ΔT scan (normalized later)
+
+# ===============================
+# Simulation: Euler + delay interpolation
+# ===============================
+def simulate_euler(gamma, tau, dt, alpha, steps, seed):
+    rng = np.random.default_rng(seed)
+    x = np.zeros(steps)
+
+    k = tau / dt
+    m = int(np.floor(k))
+    delta = k - m
+
+    x[:m+2] = rng.uniform(-0.1, 0.1, m+2)
+
+    for n in range(m+1, steps-1):
+        i0 = max(0, min(n-m, n))
+        i1 = max(0, min(n-m-1, n))
+        xd = (1 - delta) * x[i0] + delta * x[i1]
+        x[n+1] = x[n] + dt * (-gamma * x[n] + np.tanh(alpha * xd))
+
+        if not np.isfinite(x[n+1]) or abs(x[n+1]) > 5.0:
+            x[n+1] = 0.0
+
+    return x[N_TRANS:]
+
+# ===============================
+# Simulation: RK4 + delay interpolation
+# ===============================
+def simulate_rk4(gamma, tau, dt, alpha, steps, seed):
+    rng = np.random.default_rng(seed)
+    x = np.zeros(steps)
+
+    k = tau / dt
+    m = int(np.floor(k))
+    delta = k - m
+
+    x[:m+2] = rng.uniform(-0.1, 0.1, m+2)
+
+    def delayed(x, n):
+        i0 = max(0, min(n-m, n))
+        i1 = max(0, min(n-m-1, n))
+        return (1 - delta) * x[i0] + delta * x[i1]
+
+    for n in range(m+1, steps-1):
+        k1 = -gamma * x[n] + np.tanh(alpha * delayed(x, n))
+        k2 = -gamma * (x[n] + 0.5*dt*k1) + np.tanh(alpha * delayed(x, n))
+        k3 = -gamma * (x[n] + 0.5*dt*k2) + np.tanh(alpha * delayed(x, n))
+        k4 = -gamma * (x[n] + dt*k3)     + np.tanh(alpha * delayed(x, n))
+        x[n+1] = x[n] + (dt/6.0)*(k1 + 2*k2 + 2*k3 + k4)
+
+        if not np.isfinite(x[n+1]) or abs(x[n+1]) > 5.0:
+            x[n+1] = 0.0
+
+    return x[N_TRANS:]
+
+# ===============================
+# SMCI computation (Results metric)
+# ===============================
+def compute_smci(x_ref, x_dt, dt):
+    stride = max(1, int(dt / DT_REF))
+    L = 5000
+    ref = x_ref[::stride][-L:]
+    dtv = x_dt[-L:]
+    L = min(len(ref), len(dtv))
+
+    if L < 100:
+        return 1.0
+
+    return np.mean(np.abs(ref[:L] - dtv[:L])) / (np.std(x_ref) + 1e-10)
+
+# ===============================
+# Main experiment
+# ===============================
+def main():
+    rows = []
+
+    print("Running reproducibility analysis for Results...")
+
+    for gamma in GAMMAS:
+        for tau in TAUS:
+            x_ref = simulate_euler(gamma, tau, DT_REF, 4.0, N_REF, seed=0)
+
+            for alpha in ALPHAS:
+                for seed in SEEDS:
+                    dtc_euler = None
+                    dtc_rk4   = None
+
+                    for dt in DT_GRID:
+                        total_time = N_REF * DT_REF
+                        n_dt = int(total_time / dt)
+
+                        x_e = simulate_euler(gamma, tau, dt, alpha, n_dt, seed)
+                        smci_e = compute_smci(x_ref, x_e, dt)
+
+                        if dtc_euler is None and smci_e > EPSILON:
+                            dtc_euler = dt
+
+                        x_r = simulate_rk4(gamma, tau, dt, alpha, n_dt, seed)
+                        smci_r = compute_smci(x_ref, x_r, dt)
+
+                        if dtc_rk4 is None and smci_r > EPSILON:
+                            dtc_rk4 = dt
+
+                    rows.append([
+                        gamma, tau, alpha, seed,
+                        dtc_euler, None if dtc_euler is None else dtc_euler/tau,
+                        dtc_rk4,   None if dtc_rk4   is None else dtc_rk4/tau
+                    ])
+
+                    print(f"γ={gamma}, τ={tau}, α={alpha}, seed={seed} done")
+
+    # ===============================
+    # Save CSV
+    # ===============================
+    with open("results_reproducibility.csv", "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "gamma", "tau", "alpha", "seed",
+            "dtc_euler", "dtc_over_tau_euler",
+            "dtc_rk4",   "dtc_over_tau_rk4"
+        ])
+        writer.writerows(rows)
+
+    print("\n[SUCCESS] results_reproducibility.csv generated")
+
+if __name__ == "__main__":
+    main()
